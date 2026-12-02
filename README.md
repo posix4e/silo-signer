@@ -30,6 +30,8 @@ runs under QEMU, which is where it is tested.
   24 words. Keeping it on the phone's storage is written and tested under QEMU but is not safe to use yet (see
   `THREAT_MODEL.md`).
 - The phone's bootloader is unlocked. Anyone holding the phone can put another image on it.
+- A probe image for the Rabbit R1 builds, and runs under QEMU on a Cortex-A53 with the R1's device tree
+  (`scripts/qemu-r1`). Nothing has run on an R1.
 
 ## What it does
 
@@ -88,7 +90,7 @@ MkBoot/      The boot image and its signature, made in Lean
 boot/, rt/   Boot code, and the runtime's C
 Mini/, Runtime/   The runtime's Lean, from silo-os
 Tests/       signer-test, journey-test, regtest-cli, boot-img-test
-scripts/     build-bare, qemu-checks, qemu-regtest-e2e, regtest-e2e, flash-komodo
+scripts/     build-bare, qemu-checks, qemu-regtest-e2e, qemu-r1, regtest-e2e, flash-komodo
 tools/       tricorder_usb.c, the command line for the cable on macOS
 ```
 
@@ -134,6 +136,46 @@ build/tricorder-usb poll                        # the signed payment, once it is
 The live demo page in [silo-site](https://github.com/posix4e/silo-site) speaks the same frames from the browser
 over WebUSB. Its test runs `regtest-cli` as the override key of the wallet silo's `scripts/live-signer start`
 makes, of both kinds. The page has been run against a stand-in for the device, not against the Pixel.
+
+## On the Rabbit R1
+
+Nothing here has run on an R1. What there is: a probe image built for it, and a way to run that image under
+QEMU.
+
+```bash
+R1_STOCK_BOOT=/path/to/boot.img scripts/build-bare probe r1 signet
+R1_STOCK_BOOT=/path/to/boot.img R1_STOCK_DTBO=/path/to/dtbo.img scripts/qemu-r1
+```
+
+`boot.img` and `dtbo.img` are the ones in Rabbit's published firmware
+([rabbit-hmi-oss/firmware](https://github.com/rabbit-hmi-oss/firmware), rabbit_OS v0.8.293). The R1 is a
+MediaTek MT6765, and its bootloader takes a different boot image from the Pixel's: header version 2,
+2,048-byte pages, the kernel in a gzip wrapper, the device tree inside the image. `mkboot pack-v2` copies the
+page size, the load addresses and the device tree from Rabbit's image, and `mkboot check-v2` packs Rabbit's
+image again and passes only if every byte comes out the same. The output is a whole 32 MiB boot partition
+that ends in an AVB footer signed with the key in `build/avb-keys/`: Rabbit's `vbmeta` points to the boot
+partition with a chain descriptor, so the bootloader looks for a footer there.
+
+The probe stops the watchdog, then writes its report on the screen the bootloader left running, 38 characters
+across, a page at a time, and resets the device two minutes after the last page. `scripts/qemu-r1` runs the
+same image on QEMU's Cortex-A53 with the R1's device tree and saves each page to `build/r1-sim/`.
+
+What QEMU cannot show, and a first run on the device has to:
+
+- That an unlocked R1 starts an image whose footer is signed with a key that is not Rabbit's.
+- That the bootloader's framebuffer is 480 pixels to a row and 32 bits to a pixel. The bootloader passes its
+  address and nothing else. The band along the top of the screen is light blue if it is.
+- That the 120 MiB between where the bootloader loads a kernel and where it puts the device tree are free.
+  The image keeps its heap there, 106 MiB of it, of which the probe uses 72. The probe lists any reserved
+  memory the device tree places inside.
+- That the firmware answers its random-number call. The R1's processor has no random-number instruction, so
+  this is the only source. If the firmware refuses, a probe says so and starts anyway; the signer would not
+  start.
+
+The R1's processor also has no data-independent-timing mode, which `THREAT_MODEL.md` counts on for the Pixel.
+
+Not written for the R1: USB (a Mentor MUSB controller, not the Pixel's DWC3), the touchscreen, the scroll
+wheel, the side button, screens laid out for 480 by 640, and a script to flash it.
 
 ## The copy of silo-os
 
