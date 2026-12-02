@@ -6,15 +6,18 @@ import Kernel.Rng
 import Kernel.Qemu.VirtioMmio
 import Kernel.Qemu.Ramfb
 import Kernel.Komodo
+import Kernel.R1
 
 /-! # Bare-Metal AArch64 Hardware & MMU Probe (`Tricorder.ProbeMain`)
 
 Modeled directly on `silo-os/ProbeMain.lean`. Boots bare-metal on QEMU `-M virt -cpu max` and
-Pixel 9 Pro XL (`komodo` slot `_b`), reporting:
+Pixel 9 Pro XL (`komodo` slot `_b`), and is built for the Rabbit R1 (`r1`), reporting:
 - CPU identity (`MIDR_EL1`), initial EL, `FEAT_DIT` status, `FEAT_RNG` (`RNDR`) status
 - Verified `Kernel.Fdt.parse` dump of memory ranges, `bootargs`, VirtIO & `komodo` nodes
 - Hardware RNG health-checked 32-byte sample (`Kernel.Rng.collectRndr` / `VirtioRng`)
 - `SelfTest.transcript` SHA-256 digest & arbitrary-precision arithmetic check on bare metal
+- On the R1: where its device tree puts each peripheral, the watchdog's registers, the bootloader's
+  framebuffer, and any reserved memory inside the stretch the image keeps its heap in
 - Runtime MMU protection checks (`check=none|write-code|write-constant|run-data|run-heap|run-stack|read-zero|overflow|beside-device`) -/
 
 namespace Tricorder.ProbeMain
@@ -44,6 +47,31 @@ private def hex64 (v : UInt64) : String := Id.run do
     cs := cs ++ [digits[nib]!]
   return "0x" ++ String.ofList cs
 
+/-- A number in hex without its leading zeros: the R1's screen is 38 characters wide. -/
+private def hexShort (v : UInt64) : String :=
+  "0x" ++ String.ofList (Nat.toDigits 16 v.toNat)
+
+private def hexOpt (v : Option UInt64) : String :=
+  match v with
+  | some x => hexShort x
+  | none => "none"
+
+/-- What a probe reports on a Rabbit R1, where the screen is the only way out. -/
+private def reportR1 (fdt : Fdt.ParsedFdt) (r1 : R1.R1Hw) (wdt : UInt64) : BaseIO Unit := do
+  log s!"probe: R1 wdt={hexShort wdt} usb={hexOpt r1.usbBase?} kp={hexOpt r1.keypadBase?} pwrap={hexOpt r1.pwrapBase?} trng={hexOpt r1.trngBase?}"
+  log s!"probe: R1 i2c4={hexOpt r1.touchI2cBase?} touch={r1.hasTouchNode} i2c6={hexOpt r1.wheelI2cBase?} wheel={r1.hasWheelNode} fw-rng={r1.hasFirmwareRng}"
+  match ← R1.readWatchdog wdt with
+  | some regs =>
+    log s!"probe: R1 wdt MODE={hexShort regs[0]!.toUInt64} LEN={hexShort regs[1]!.toUInt64} STA={hexShort regs[2]!.toUInt64} NONRST={hexShort regs[3]!.toUInt64} NONRST2={hexShort regs[4]!.toUInt64}"
+  | none => log "probe: R1 wdt registers not announced"
+  let fb ← Hw.fbInfo
+  log s!"probe: R1 fb={hexShort fb.base} {fb.width}x{fb.height} stride={fb.stride}"
+  let reserved := R1.reservedInKernelWindow fdt
+  if reserved.isEmpty then
+    log s!"probe: R1 nothing reserved in {hexShort R1.kernelWindowBase}-{hexShort R1.kernelWindowEnd}"
+  for (name, b, s) in reserved do
+    log s!"probe: R1 RESERVED IN KERNEL WINDOW: {name} {hexShort b}+{hexShort s}"
+
 @[export tricorder_bare_main]
 def bareMain : IO UInt32 := do
   log "probe: Tricorder bare-metal AArch64 OS probe starting"
@@ -63,6 +91,9 @@ def bareMain : IO UInt32 := do
     let kom := Komodo.discoverFromFdt fdt
     if kom.deconBase?.isSome || kom.ufsBase?.isSome || kom.dwc3Base?.isSome then
       log s!"probe:   komodo FDT: uart={kom.uartBase?.map hex64} decon={kom.deconBase?.map hex64} wdt={kom.wdtBase?.map hex64} gpio={kom.gpioAliveBase?.map hex64} ufs={kom.ufsBase?.map hex64} dwc3={kom.dwc3Base?.map hex64}"
+    let r1 := R1.discoverFromFdt fdt
+    if let some wdt := r1.wdtBase? then
+      reportR1 fdt r1 wdt
 
   -- 2. Discover announced MMIO windows & VirtIO devices
   let wins ← Hw.windows

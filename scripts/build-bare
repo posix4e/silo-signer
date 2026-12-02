@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds a 100% bare-metal AArch64 Tricorder OS image (zero Linux, zero Android, zero libc, zero SDK):
 #
-#   scripts/build-bare <probe|os> <qemu|komodo> [regtest|signet|mainnet]
+#   scripts/build-bare <probe|os> <qemu|komodo|r1> [regtest|signet|mainnet]
 #
 # Outputs:
 #   build/bare-<kind>-<board>-<net>/tricorder.elf
@@ -9,6 +9,13 @@
 #   build/bare-<kind>-<board>-<net>/boot.img       (AOSP boot_img_hdr_v4, zero ramdisk)
 #   build/bare-<kind>-<board>-<net>/vbmeta.img     (AVB2 RSA-4096 signed vbmeta covering boot.img)
 #   build/bare-<kind>-<board>-<net>/avb_pkmd.bin   (for `fastboot flash avb_custom_key`)
+#
+# The Rabbit R1 (`r1`, MediaTek MT6765) takes a different boot image: `boot_img_hdr_v2`, the kernel in
+# a gzip wrapper, the device tree inside the image, and an AVB hash footer at the end of the partition.
+# Its page size, load addresses and device tree are copied from Rabbit's own boot image, so set
+#   R1_STOCK_BOOT=/path/to/boot.img
+# to the `boot.img` in Rabbit's published firmware (github.com/rabbit-hmi-oss/firmware). Without it the
+# build stops after `Image`. For `r1` the only packed output is `boot.img`, a whole 32 MiB partition.
 set -euo pipefail
 
 kind="${1:-probe}"
@@ -18,14 +25,21 @@ net="${3:-regtest}"
 case "$kind" in
   probe) lake_target="tricorder-probe"; init_sym="initialize_tricorder_Tricorder_ProbeMain" ;;
   os)    lake_target="tricorder-os";    init_sym="initialize_tricorder_Tricorder_OsMain" ;;
-  *) echo "usage: scripts/build-bare <probe|os> <qemu|komodo> [regtest|signet|mainnet]" >&2; exit 2 ;;
+  *) echo "usage: scripts/build-bare <probe|os> <qemu|komodo|r1> [regtest|signet|mainnet]" >&2; exit 2 ;;
 esac
 
+# `text_offset` is how far above the start of RAM the image sits; `march` is the oldest processor the
+# C may assume. The R1's Cortex-A53 cores are ARMv8.0: no LSE atomics, no DIT, no RNDR.
+text_offset="0x200000"
+march="armv8.4-a"
+board_defs=()
 case "$board" in
   qemu)   load_base="0x40200000" ;;
   komodo) load_base="0xA0000000" ;;
-  *) echo "unknown board: $board (expected qemu or komodo)" >&2; exit 2 ;;
+  r1)     load_base="0x40080000"; text_offset="0x80000"; march="armv8-a"; board_defs+=(-DTRICORDER_BOARD_R1) ;;
+  *) echo "unknown board: $board (expected qemu, komodo or r1)" >&2; exit 2 ;;
 esac
+[ "$kind" = probe ] && board_defs+=(-DTRICORDER_PROBE)
 
 case "$net" in
   regtest | signet | mainnet) ;;
@@ -81,7 +95,7 @@ fi
 
 asm_flags=(--target=aarch64-none-elf -c)
 c_common=(--target=aarch64-none-elf -ffreestanding -nostdinc -fno-builtin -fno-stack-protector
-  -mstrict-align -march=armv8.4-a -ffixed-x18
+  -mstrict-align "-march=$march" -ffixed-x18 ${board_defs[@]+"${board_defs[@]}"}
   -isystem "$toolchain/include/clang" -I "$toolchain/include" -I "$root/rt" -I "$root/boot/aarch64"
   -O2 -fdata-sections -ffunction-sections)
 
@@ -125,6 +139,7 @@ done < "$rsp"
 echo "==> linking $out/tricorder.elf (${#lean_objs[@]} Lean modules, LOAD_BASE=$load_base)"
 "$ld" -static -nostdlib \
   --defsym="LOAD_BASE=$load_base" \
+  --defsym="TEXT_OFFSET=$text_offset" \
   --defsym="initialize_tricorder_entry=$init_sym" \
   -T "$root/boot/aarch64/link.ld" \
   --gc-sections --strip-all \
@@ -144,6 +159,22 @@ if [ ! -f "$avbdir/avb_rsa4096.pem" ] || [ ! -f "$avbdir/avb_rsa4096_pub.pem" ];
   echo "==> generating local RSA-4096 AVB2 signing key in $avbdir/"
   openssl genrsa -out "$avbdir/avb_rsa4096.pem" 4096 2>/dev/null
   openssl rsa -in "$avbdir/avb_rsa4096.pem" -pubout -out "$avbdir/avb_rsa4096_pub.pem" 2>/dev/null
+fi
+
+if [ "$board" = r1 ]; then
+  # boot_img_hdr_v2 around a gzip-wrapped Image, with the stock image's addresses and device tree.
+  if [ -z "${R1_STOCK_BOOT:-}" ] || [ ! -f "$R1_STOCK_BOOT" ]; then
+    ls -lh "$out/Image"
+    echo "build-bare: built $out/Image; set R1_STOCK_BOOT=/path/to/Rabbit's boot.img to pack boot.img" >&2
+    exit 2
+  fi
+  .lake/build/bin/mkboot check-v2 "$R1_STOCK_BOOT"
+  .lake/build/bin/mkboot pack-v2 "$out/Image" "$R1_STOCK_BOOT" \
+    "$avbdir/avb_rsa4096.pem" "$avbdir/avb_rsa4096_pub.pem" \
+    "$out/boot.img" \
+    "tricorder.board=$board tricorder.net=$net"
+  ls -lh "$out/Image" "$out/boot.img"
+  exit 0
 fi
 
 .lake/build/bin/mkboot pack "$out/Image" \

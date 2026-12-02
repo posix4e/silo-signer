@@ -34,6 +34,24 @@ lean_obj_res silo_plat_write(b_lean_obj_arg bytes) {
 
 lean_obj_res silo_plat_random(size_t count) {
     if (!boot_has_rndr) {
+#ifdef TRICORDER_PROBE
+        /* Lean's own start-up asks for eight bytes to seed its default generator, which nothing here
+           uses for secrets. A probe makes no keys and signs nothing, so on a processor with no entropy
+           source it answers that one request from the timer and says so, rather than stop before it
+           has reported anything. Every other image refuses, below. */
+        if (count <= 8) {
+            static int told = 0;
+            if (!told) {
+                static char const note[] = "probe: NO ENTROPY SOURCE: start-up seed is the timer, not random\n";
+                boot_serial_write(note, sizeof(note) - 1);
+                told = 1;
+            }
+            lean_object * seed = lean_alloc_sarray(1, count, count);
+            uint64_t ticks = boot_cntvct();
+            for (size_t i = 0; i < count; i++) lean_sarray_cptr(seed)[i] = (uint8_t)(ticks >> (8 * i));
+            return lean_io_result_mk_ok(seed);
+        }
+#endif
         return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("hardware RNDR unavailable")));
     }
     lean_object * bytes = lean_alloc_sarray(1, count, count);

@@ -52,9 +52,69 @@ static int mmu_enabled = 0;
 static uint32_t fb_con_x = 32;
 static uint32_t fb_con_y = 148;
 static uint32_t fb_con_color = 0xFF66CCFFU; /* LCARS Science Cyan */
-static int is_komodo_board(void) {
-    return (uint64_t)(uintptr_t)__image_start >= 0x80000000ULL;
+/* Where the screen console starts, the margin it keeps on the right, and how many screen pixels one
+   font pixel takes. These are the Pixel's values; `early_boot` changes them for a smaller screen. */
+static uint32_t fb_con_left = 32;
+static uint32_t fb_con_top = 148;
+static uint32_t fb_con_right = 16;
+static uint32_t fb_con_scale = 3;
+static int fb_con_page_full = 0;
+
+/* The Rabbit R1 (MediaTek MT6765) is chosen when the image is built (`scripts/build-bare <kind> r1`):
+   its RAM starts where QEMU's does, so the load address cannot tell the two apart. */
+static int is_r1_board(void) {
+#ifdef TRICORDER_BOARD_R1
+    return 1;
+#else
+    return 0;
+#endif
 }
+static int is_komodo_board(void) {
+    return !is_r1_board() && (uint64_t)(uintptr_t)__image_start >= 0x80000000ULL;
+}
+/* The boards with no serial port to hand, where boot messages are drawn on the screen instead. */
+static int has_fb_console(void) {
+    return is_komodo_board() || is_r1_board();
+}
+static void komodo_delay_ms(uint32_t ms);
+
+/* ---- Rabbit R1 (MediaTek MT6765) ----
+   From the device tree in Rabbit's stock firmware (rabbit_OS v0.8.293) and the MediaTek watchdog
+   driver in Linux (`drivers/watchdog/mtk_wdt.c`; the R1's watchdog node says it is compatible with
+   "mediatek,mt6589-wdt"). */
+#define R1_TOPRGU_DEFAULT    0x10007000ULL /* toprgu@10007000: watchdog and reset control */
+#define R1_WDT_MODE          0x00
+#define R1_WDT_RESTART       0x08
+#define R1_WDT_SWRST         0x14
+#define R1_WDT_MODE_KEY      0x22000000u
+#define R1_WDT_MODE_EN       (1u << 0)
+#define R1_WDT_MODE_EXTEN    (1u << 2)
+#define R1_WDT_MODE_IRQ      (1u << 3)
+#define R1_WDT_MODE_AUTORST  (1u << 4)     /* come back up after the reset without the power key held */
+#define R1_WDT_MODE_DUAL     (1u << 6)
+#define R1_WDT_RESTART_KEY   0x1971u
+#define R1_WDT_SWRST_KEY     0x1209u
+/* The stock boot image puts the kernel at 0x40080000 and the device tree at 0x47880000. The 120 MiB
+   between them is where the bootloader unpacks a kernel, so it keeps that stretch clear of everything
+   else. The image, its heap and its DMA arena stay inside it. */
+#define R1_KERNEL_WINDOW_END 0x47880000ULL
+/* The panel (ili9883, 480x640, DSI video mode) is scanned out continuously from the framebuffer the
+   bootloader set up, so what is written there shows with no flush step. The bootloader passes the
+   framebuffer's address and the size of its memory, not its geometry: one 32-bit word per pixel and
+   480 pixels per row are what MediaTek's bootloader uses for a panel this size. */
+#define R1_FB_WIDTH          480u
+#define R1_FB_HEIGHT         640u
+#define R1_BANNER_ROWS       32u
+#define R1_PAGE_HOLD_MS      8000u
+#define R1_PROBE_RESET_MS    120000u
+
+static uint64_t r1_wdt_base = R1_TOPRGU_DEFAULT;
+static uint32_t r1_wdt_mode_at_entry = 0;
+static uint64_t fdt_r1_wdt_base = 0;
+static uint32_t fdt_lfb_base_h = 0;
+static uint32_t fdt_lfb_base_l = 0;
+static uint32_t fdt_lfb_vram = 0;
+static int fdt_r1_has_fw_rng = 0;
 
 static void komodo_decon_kick(void) {
     volatile uint32_t * decon = (volatile uint32_t *)(uintptr_t)0x19470000ULL;
@@ -120,6 +180,7 @@ static uint8_t const * fb_glyph(char c) {
     static uint8_t const comma[7] = {0x00,0x00,0x00,0x00,0x04,0x04,0x08};
     static uint8_t const bang[7]  = {0x04,0x04,0x04,0x04,0x04,0x00,0x04};
     static uint8_t const under[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
+    static uint8_t const semi[7]  = {0x00,0x04,0x04,0x00,0x04,0x04,0x08};
     if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
     if (c >= 'A' && c <= 'Z') return alpha[c - 'A'];
     if (c >= '0' && c <= '9') return digits[c - '0'];
@@ -136,29 +197,53 @@ static uint8_t const * fb_glyph(char c) {
     case ',': return comma;
     case '!': return bang;
     case '_': return under;
+    case ';': return semi;
     default:  return unk;
     }
+}
+
+/* Moves the console to the start of the next line. At the bottom of the Pixel's tall screen it goes
+   back to the top, over what was there. The R1's screen holds about thirty lines, so there a full
+   page is noted, and turned only once there is more to show. */
+static void fb_console_newline(uint32_t ch) {
+    fb_con_x = fb_con_left;
+    fb_con_y += ch;
+    if (fb_con_y + ch >= boot_fb_height) {
+        if (is_r1_board()) fb_con_page_full = 1;
+        else fb_con_y = fb_con_top;
+    }
+}
+
+/* Leaves a full page up long enough to read, then clears it and starts again at the top. */
+static void fb_console_turn_page(void) {
+    komodo_delay_ms(R1_PAGE_HOLD_MS);
+    volatile uint32_t * px = (volatile uint32_t *)(uintptr_t)boot_fb_base;
+    for (uint32_t y = fb_con_top; y < boot_fb_height; y++) {
+        for (uint32_t x = 0; x < boot_fb_width; x++) {
+            px[(uint64_t)y * (uint64_t)boot_fb_stride + x] = 0xFF000000U;
+        }
+    }
+    fb_con_y = fb_con_top;
+    fb_con_page_full = 0;
 }
 
 static void fb_console_putc(char c) {
     if (!mmu_enabled || boot_fb_console_quiet || boot_fb_base == 0 || boot_fb_width < 64 || boot_fb_height < 200)
         return;
-    uint32_t const scale = 3;
+    uint32_t const scale = fb_con_scale;
     uint32_t const cw = 6 * scale;
     uint32_t const ch = 9 * scale;
     if (c == '\n') {
-        fb_con_x = 32;
-        fb_con_y += ch;
-        if (fb_con_y + ch >= boot_fb_height) fb_con_y = 148;
+        fb_console_newline(ch);
         __asm__ volatile("dsb sy" ::: "memory");
-        komodo_decon_kick();
+        if (is_komodo_board()) komodo_decon_kick();
         return;
     }
     if (c == '\r') return;
-    if (fb_con_x + cw >= boot_fb_width - 16) {
-        fb_con_x = 32;
-        fb_con_y += ch;
-        if (fb_con_y + ch >= boot_fb_height) fb_con_y = 148;
+    if (fb_con_page_full) fb_console_turn_page();
+    if (fb_con_x + cw >= boot_fb_width - fb_con_right) {
+        fb_console_newline(ch);
+        if (fb_con_page_full) fb_console_turn_page();
     }
     uint8_t const * g = fb_glyph(c);
     volatile uint32_t * px = (volatile uint32_t *)(uintptr_t)boot_fb_base;
@@ -206,16 +291,17 @@ static uint32_t read_be32(uint8_t const * p) {
 }
 
 void boot_serial_write(char const * bytes, size_t length) {
-    if (is_komodo_board() && boot_fb_console_quiet && length >= 12) {
+    if (has_fb_console() && boot_fb_console_quiet && length >= 12) {
         if ((bytes[0] == 's' && bytes[1] == 'i' && bytes[2] == 'l' && bytes[3] == 'o' && bytes[4] == ' ') ||
             (bytes[0] == 'I' && bytes[1] == 'N' && bytes[2] == 'T' && bytes[3] == 'E' && bytes[4] == 'R')) {
             boot_fb_console_quiet = 0;
             fb_con_color = 0xFFFF4444U;
-            fb_con_x = 32;
-            fb_con_y = 200;
+            fb_con_x = fb_con_left;
+            fb_con_y = is_r1_board() ? fb_con_top : 200;
+            fb_con_page_full = 0;
         }
     }
-    if (is_komodo_board() && !boot_fb_console_quiet) {
+    if (has_fb_console() && !boot_fb_console_quiet) {
         for (size_t i = 0; i < length; i++) fb_console_putc(bytes[i]);
     }
     if (serial_base == 0) return;
@@ -253,6 +339,24 @@ void boot_serial_hex64(uint64_t v) {
     for (int i = 0; i < 16; i++) buf[2 + i] = hex[(v >> (60 - 4 * i)) & 0xf];
     buf[18] = 0;
     boot_serial_write(buf, 18);
+}
+
+/* A number in hex without its leading zeros: the R1's screen is 38 characters wide. */
+static void boot_serial_hex(uint64_t v) {
+    static char const hex[] = "0123456789abcdef";
+    char buf[18];
+    int pos = 0;
+    buf[pos++] = '0';
+    buf[pos++] = 'x';
+    int started = 0;
+    for (int i = 0; i < 16; i++) {
+        unsigned digit = (unsigned)((v >> (60 - 4 * i)) & 0xf);
+        if (digit != 0 || started || i == 15) {
+            buf[pos++] = hex[digit];
+            started = 1;
+        }
+    }
+    boot_serial_write(buf, (size_t)pos);
 }
 
 static void boot_serial_dec(int v) {
@@ -301,20 +405,66 @@ static void komodo_psci_poweroff(void) {
     komodo_wdt_hard_reset();
 }
 
+/* Stops the R1's watchdog, which the bootloader may have left counting: nothing here kicks it.
+   `mtk_wdt_stop`: clear the enable bit and write the mode register back with its key. */
+static void r1_wdt_disable(void) {
+    volatile uint32_t * wdt = (volatile uint32_t *)(uintptr_t)r1_wdt_base;
+    uint32_t mode = wdt[R1_WDT_MODE / 4];
+    r1_wdt_mode_at_entry = mode;
+    wdt[R1_WDT_MODE / 4] = (mode & 0x00FFFFFFu & ~R1_WDT_MODE_EN) | R1_WDT_MODE_KEY;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Resets the R1 through the same watchdog block, the way MediaTek's kernel reboots: an immediate
+   whole-chip reset, flagged so the device starts again without the power key held. */
+static _Noreturn void r1_wdt_reset(void) {
+    volatile uint32_t * wdt = (volatile uint32_t *)(uintptr_t)r1_wdt_base;
+    wdt[R1_WDT_RESTART / 4] = R1_WDT_RESTART_KEY;
+    uint32_t mode = wdt[R1_WDT_MODE / 4] & 0x00FFFFFFu;
+    mode &= ~(R1_WDT_MODE_EN | R1_WDT_MODE_IRQ | R1_WDT_MODE_DUAL);
+    wdt[R1_WDT_MODE / 4] = mode | R1_WDT_MODE_EXTEN | R1_WDT_MODE_AUTORST | R1_WDT_MODE_KEY;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (;;) {
+        wdt[R1_WDT_SWRST / 4] = R1_WDT_SWRST_KEY;
+        __asm__ volatile("dsb sy" ::: "memory");
+        komodo_delay_ms(5);
+    }
+}
+
+/* Where an R1 image ends up when it has nothing more to do. It cannot read the R1's keys yet. A
+   probe leaves its last page up for two minutes and then resets: a slot that never marks itself good
+   uses up one of the bootloader's tries each time it boots, so the device should go back to the
+   other slot by itself. Anything else stays halted with the screen as it is. */
+static _Noreturn void r1_halt(void) {
+#ifdef TRICORDER_PROBE
+    boot_serial_puts("RESET IN 120 S\n");
+    komodo_delay_ms(R1_PROBE_RESET_MS);
+    r1_wdt_reset();
+#else
+    for (;;) __asm__ volatile("wfi");
+#endif
+}
+
 _Noreturn void boot_halt(int code) {
+    if (is_r1_board() && code == 99) {
+        r1_wdt_reset();
+    }
     if (is_komodo_board() && code == 99) {
         komodo_psci_reset();
     }
     if (is_komodo_board() && code == 98) {
         komodo_psci_poweroff();
     }
-    if (is_komodo_board()) {
+    if (has_fb_console()) {
         boot_fb_console_quiet = 0;
         if (code != 0) fb_con_color = 0xFFFF4444U;
     }
     boot_serial_puts("TRICORDER_EXIT=");
     boot_serial_dec(code);
     boot_serial_puts("\n");
+    if (is_r1_board()) {
+        r1_halt();
+    }
     if (!is_komodo_board()) {
         /* PSCI_0_2_FN_SYSTEM_OFF via HVC #0 (exits QEMU -M virt cleanly). */
         register uint64_t x0 __asm__("x0") = 0x84000008ULL;
@@ -337,7 +487,7 @@ _Noreturn void boot_halt(int code) {
     for (;;) __asm__ volatile("wfi");
 }
 
-static int boot_has_smc_trng = 0; /* 1 = Exynos SMC_CMD_RANDOM, 2 = ARM SMCCC_TRNG_RND64 */
+static int boot_has_smc_trng = 0; /* 1 = Exynos SMC_CMD_RANDOM, 2 = ARM SMCCC_TRNG_RND64, 3 = MediaTek GET_RND */
 static int boot_smc_trng_tested = 0;
 static uint64_t boot_smc_trng_err = 0;
 
@@ -457,12 +607,33 @@ static int arm_smccc_trng64(uint64_t * out) {
     return 0;
 }
 
+/* The R1's Cortex-A53 cores have no RNDR. Its firmware has a random-number call, the one MediaTek's
+   `mt67xx-rng` kernel driver uses (`drivers/char/hw_random/mt67xx-rng.c` in Rabbit's kernel source):
+   function 0x26A of the vendor's fast calls, with the driver's magic number as its argument, giving
+   four 32-bit words back in x0..x3. Rabbit's kernel is built without that driver, so nothing on a
+   stock R1 uses the call; the R1's firmware image does contain both constants. A call the firmware
+   does not know comes back with x0 all ones and the other registers as they were sent. */
+#define MTK_SIP_KERNEL_GET_RND 0xC200026AULL
+#define MT67XX_RNG_MAGIC       0x74726E67ULL
+
+static int r1_smc_trng64(uint64_t * out) {
+    uint64_t r0 = MTK_SIP_KERNEL_GET_RND, r1 = MT67XX_RNG_MAGIC, r2 = 0, r3 = 0;
+    exynos_cm_smc(&r0, &r1, &r2, &r3);
+    if ((uint32_t)r0 == 0xFFFFFFFFu) return 0;
+    if (r1 == MT67XX_RNG_MAGIC && r2 == 0 && r3 == 0) return 0;
+    *out = (uint64_t)(uint32_t)r0 | ((uint64_t)(uint32_t)r1 << 32);
+    return 1;
+}
+
 int boot_rndr64(uint64_t * out) {
     if (boot_has_smc_trng == 1) {
         return komodo_smc_trng64(out);
     }
     if (boot_has_smc_trng == 2) {
         return arm_smccc_trng64(out);
+    }
+    if (boot_has_smc_trng == 3) {
+        return r1_smc_trng64(out);
     }
     if (!boot_has_rndr) return 0;
     uint64_t val = 0;
@@ -590,6 +761,19 @@ static int str_eq(char const * a, char const * b) {
 
 static uint64_t fdt_splash_base = 0;
 
+/* Whether a device-tree string list (`compatible`: strings end to end, each with its NUL) has `want`. */
+static int strlist_has(uint8_t const * list, uint32_t len, char const * want) {
+    uint32_t i = 0;
+    while (i < len) {
+        uint32_t j = 0;
+        while (i + j < len && list[i + j] != 0 && want[j] != 0 && (char)list[i + j] == want[j]) j++;
+        if (i + j < len && list[i + j] == 0 && want[j] == 0) return 1;
+        while (i < len && list[i] != 0) i++;
+        i++;
+    }
+    return 0;
+}
+
 static int str_starts_with(char const * s, char const * pref) {
     while (*pref) {
         if (*s != *pref) return 0;
@@ -608,8 +792,26 @@ static void early_scan_fdt(uint64_t fdt_phys) {
     uint8_t const * raw = (uint8_t const *)(uintptr_t)fdt_phys;
     if (read_be32(raw) != 0xd00dfeedU) return;
     uint32_t total = read_be32(raw + 4);
-    if (total < 40 || total > sizeof(fdt_copy)) return;
+    if (total < 40) return;
+    int trimmed = 0;
+    if (total > sizeof(fdt_copy)) {
+        /* A bootloader can hand over a tree whose `totalsize` counts room it left for its own
+           additions. Only the part up to the end of the structure and strings blocks is in use, so a
+           tree too big to copy whole is copied up to there, and the copy's `totalsize` says so. */
+        uint64_t struct_end = (uint64_t)read_be32(raw + 8) + read_be32(raw + 36);
+        uint64_t strings_end = (uint64_t)read_be32(raw + 12) + read_be32(raw + 32);
+        uint64_t used = struct_end > strings_end ? struct_end : strings_end;
+        if (used < 40 || used > sizeof(fdt_copy)) return;
+        total = (uint32_t)used;
+        trimmed = 1;
+    }
     for (uint32_t i = 0; i < total; i++) fdt_copy[i] = raw[i];
+    if (trimmed) {
+        fdt_copy[4] = (uint8_t)(total >> 24);
+        fdt_copy[5] = (uint8_t)(total >> 16);
+        fdt_copy[6] = (uint8_t)(total >> 8);
+        fdt_copy[7] = (uint8_t)total;
+    }
     boot_fdt_size = total;
 
     uint32_t off_struct = read_be32(fdt_copy + 8);
@@ -625,6 +827,9 @@ static void early_scan_fdt(uint64_t fdt_phys) {
     int depth = 0;
     int chosen_depth = -1;
     int splash_depth = -1;
+    int wdt_depth = -1;       /* R1: depth of a node that says it is the MT6765 watchdog */
+    int reg_depth = -1;       /* R1: depth of the node whose `reg` was read last */
+    uint64_t reg_base = 0;
 
     while (pos + 4 <= end) {
         uint32_t tok = read_be32(fdt_copy + pos);
@@ -644,6 +849,8 @@ static void early_scan_fdt(uint64_t fdt_phys) {
         } else if (tok == 2) { /* FDT_END_NODE */
             if (depth == chosen_depth) { in_chosen = 0; chosen_depth = -1; }
             if (depth == splash_depth) { in_splash = 0; splash_depth = -1; }
+            if (depth == wdt_depth) wdt_depth = -1;
+            if (depth == reg_depth) reg_depth = -1;
             if (depth > 0) depth--;
         } else if (tok == 3) { /* FDT_PROP */
             if (pos + 8 > end) break;
@@ -661,6 +868,26 @@ static void early_scan_fdt(uint64_t fdt_phys) {
                 } else if (in_splash && str_eq(pname, "reg") && (plen == 12 || plen == 16)) {
                     uint64_t base = ((uint64_t)read_be32(pval) << 32) | (uint64_t)read_be32(pval + 4);
                     if (base >= 0x80000000ULL && base < 0xFD3E0000ULL) fdt_splash_base = base;
+                } else if (is_r1_board()) {
+                    /* What the R1's bootloader says about the framebuffer it left running, and where
+                       the device tree puts the watchdog. */
+                    if (in_chosen && plen == 4 && str_eq(pname, "atag,videolfb-fb_base_h")) {
+                        fdt_lfb_base_h = read_be32(pval);
+                    } else if (in_chosen && plen == 4 && str_eq(pname, "atag,videolfb-fb_base_l")) {
+                        fdt_lfb_base_l = read_be32(pval);
+                    } else if (in_chosen && plen == 4 && str_eq(pname, "atag,videolfb-vramSize")) {
+                        fdt_lfb_vram = read_be32(pval);
+                    } else if (str_eq(pname, "compatible") && strlist_has(pval, plen, "mediatek,mt67xx-rng")) {
+                        fdt_r1_has_fw_rng = 1;
+                    } else if (str_eq(pname, "compatible") && strlist_has(pval, plen, "mediatek,mt6765-wdt")) {
+                        wdt_depth = depth;
+                    } else if (str_eq(pname, "reg") && plen >= 16) {
+                        reg_depth = depth;
+                        reg_base = ((uint64_t)read_be32(pval) << 32) | (uint64_t)read_be32(pval + 4);
+                    }
+                    if (fdt_r1_wdt_base == 0 && wdt_depth == depth && reg_depth == depth) {
+                        fdt_r1_wdt_base = reg_base;
+                    }
                 }
             }
             pos = (pos + plen + 3) & ~3U;
@@ -772,7 +999,7 @@ static void komodo_probe_live_fb(void) {
 }
 
 void early_fault_handler(uint64_t esr, uint64_t far, uint64_t elr, uint64_t kind) {
-    if (is_komodo_board()) {
+    if (has_fb_console()) {
         boot_fb_console_quiet = 0;
         fb_con_color = 0xFFFF4444U; /* Bright red on OLED for any CPU exception */
     }
@@ -814,6 +1041,13 @@ static void enable_mmu(void) {
     uint64_t heap_base = (uint64_t)(uintptr_t)__image_end;
     uint64_t heap_len  = is_komodo_board() ? (128ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
     uint64_t dma_len   = is_komodo_board() ? (8ULL * 1024ULL * 1024ULL)   : (16ULL * 1024ULL * 1024ULL);
+    if (is_r1_board()) {
+        /* Everything up to the device tree's place, less the DMA arena, in whole 2 MiB blocks: about
+           106 MiB of heap for an image this size. */
+        dma_len  = 8ULL * 1024ULL * 1024ULL;
+        heap_len = heap_base + dma_len < R1_KERNEL_WINDOW_END
+            ? ((R1_KERNEL_WINDOW_END - dma_len - heap_base) & ~0x1fffffULL) : 0;
+    }
     if (boot_fb_base != 0 && boot_fb_height > 0 && boot_fb_stride > 0) {
         uint64_t fb_len = (uint64_t)boot_fb_height * (uint64_t)boot_fb_stride * (uint64_t)boot_fb_bpp;
         uint64_t fb_end = (boot_fb_base + fb_len + 0x1fffffULL) & ~0x1fffffULL;
@@ -822,6 +1056,10 @@ static void enable_mmu(void) {
         }
     }
     uint64_t dma_base  = heap_base + heap_len;
+    if (is_r1_board() && (heap_len == 0 || dma_base + dma_len > R1_KERNEL_WINDOW_END)) {
+        boot_serial_puts("tricorder boot: image, heap and DMA arena do not fit below the device tree\n");
+        boot_halt(73);
+    }
     boot_heap_start = (void *)(uintptr_t)heap_base;
     boot_heap_size  = (size_t)heap_len;
     boot_device_start = (void *)(uintptr_t)dma_base;
@@ -901,8 +1139,29 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
     /* Copy FDT before turning on our strict Stage-1 MMU. */
     early_scan_fdt(fdt_phys);
 
-    /* Announce MMIO windows for QEMU (-M virt) or official Tensor G4 (`zumapro` / `komodo`). */
-    if (!is_komodo_board()) {
+    /* Announce MMIO windows for the Rabbit R1, QEMU (-M virt) or official Tensor G4 (`zumapro` / `komodo`). */
+    if (is_r1_board()) {
+        /* No serial port to hand: log onto the screen the bootloader left running. The watchdog is
+           stopped first, before anything slow. */
+        serial_base = 0;
+        if (fdt_r1_wdt_base != 0) r1_wdt_base = fdt_r1_wdt_base;
+        r1_wdt_disable();
+        add_window(r1_wdt_base, 0x1000ULL);     /* toprgu: watchdog and reset control */
+        uint64_t lfb = ((uint64_t)fdt_lfb_base_h << 32) | (uint64_t)fdt_lfb_base_l;
+        if (lfb != 0 && (uint64_t)fdt_lfb_vram >= (uint64_t)R1_FB_WIDTH * R1_FB_HEIGHT * 4ULL) {
+            boot_fb_base = lfb;
+            boot_fb_width = R1_FB_WIDTH;
+            boot_fb_height = R1_FB_HEIGHT;
+            boot_fb_stride = R1_FB_WIDTH;
+            boot_fb_bpp = 4;
+        }
+        fb_con_scale = 2;
+        fb_con_left = 8;
+        fb_con_right = 8;
+        fb_con_top = R1_BANNER_ROWS + 8;
+        fb_con_x = fb_con_left;
+        fb_con_y = fb_con_top;
+    } else if (!is_komodo_board()) {
         serial_base = 0x09000000ULL;
         serial_is_pl011 = 1;
         add_window(0x09000000ULL, 0x1000ULL);   /* PL011 UART */
@@ -945,6 +1204,19 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
     }
 
     enable_mmu();
+
+    /* R1: clear the bootloader's logo and put a band of colour along the top. The band is light blue
+       if the framebuffer is what this image takes it to be; amber means red and blue are swapped. */
+    if (is_r1_board() && boot_fb_base != 0) {
+        volatile uint32_t * px = (volatile uint32_t *)(uintptr_t)boot_fb_base;
+        for (uint32_t y = 0; y < boot_fb_height; y++) {
+            uint32_t clr = y < R1_BANNER_ROWS ? 0xFF66CCFFU : 0xFF000000U;
+            for (uint32_t x = 0; x < boot_fb_width; x++) {
+                px[(uint64_t)y * (uint64_t)boot_fb_stride + x] = clr;
+            }
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 
     /* Visual proof-of-life banner on Pixel 9 Pro XL OLED + immediate DECON0 command-mode flush! */
     if (is_komodo_board()) {
@@ -990,13 +1262,25 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
         }
     }
 
+    /* R1: ask the firmware for random words, if the device tree says it has the call. Two answers
+       that differ are taken as a working source; `Kernel.Rng` health-checks what it is given later. */
+    if (is_r1_board() && !boot_has_rndr && fdt_r1_has_fw_rng) {
+        boot_serial_puts("tricorder boot: asking the firmware for random words\n");
+        uint64_t first = 0, second = 0;
+        if (r1_smc_trng64(&first) && r1_smc_trng64(&second) && first != second) {
+            boot_has_smc_trng = 3;
+            boot_has_rndr = 1;
+        }
+    }
+
     boot_serial_puts("tricorder boot: AArch64 EL1 bare-metal, Stage-1 MMU + WXN active\n");
     boot_serial_puts("tricorder boot: MIDR=");
     boot_serial_hex64(boot_midr);
     boot_serial_puts(" DIT=");
     boot_serial_puts(boot_dit_enabled ? "ON" : (boot_has_dit ? "OFF" : "UNSUPPORTED"));
     boot_serial_puts(" RNDR=");
-    boot_serial_puts(boot_has_smc_trng == 1 ? "EXYSWD-TRNG" : (boot_has_smc_trng == 2 ? "SMCCC-TRNG" : (boot_has_rndr ? "YES" : "NO")));
+    boot_serial_puts(boot_has_smc_trng == 1 ? "EXYSWD-TRNG" : (boot_has_smc_trng == 2 ? "SMCCC-TRNG" :
+                     (boot_has_smc_trng == 3 ? "MTK-FIRMWARE" : (boot_has_rndr ? "YES" : "NO"))));
     if (!boot_has_rndr && is_komodo_board()) {
         boot_serial_puts(" SMCERR=");
         boot_serial_hex64(boot_smc_trng_err);
@@ -1014,6 +1298,25 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
         boot_serial_dec(r_ok);
     }
     boot_serial_puts("\n");
+    if (is_r1_board()) {
+        boot_serial_puts("tricorder boot: R1 FB=");
+        boot_serial_hex(boot_fb_base);
+        boot_serial_puts(" VRAM=");
+        boot_serial_hex(fdt_lfb_vram);
+        boot_serial_puts("\ntricorder boot: WDT=");
+        boot_serial_hex(r1_wdt_base);
+        boot_serial_puts(" MODE WAS ");
+        boot_serial_hex(r1_wdt_mode_at_entry);
+        boot_serial_puts(" NOW ");
+        boot_serial_hex(*(volatile uint32_t *)(uintptr_t)(r1_wdt_base + R1_WDT_MODE));
+        boot_serial_puts("\ntricorder boot: IMAGE=");
+        boot_serial_hex((uint64_t)(uintptr_t)__image_start);
+        boot_serial_puts(" HEAP=");
+        boot_serial_hex((uint64_t)(uintptr_t)boot_heap_start);
+        boot_serial_puts(" TO ");
+        boot_serial_hex((uint64_t)(uintptr_t)boot_device_start + boot_device_size);
+        boot_serial_puts("\n");
+    }
     if (is_komodo_board()) {
         boot_serial_puts("tricorder boot: FB=");
         boot_serial_hex64(boot_fb_base);

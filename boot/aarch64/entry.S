@@ -20,7 +20,7 @@ Responsibilities (kept minimal and auditable):
 _image_start:
     b       _start_code              /* 0x00: code0 — branch over header */
     .word   0                        /* 0x04: code1 */
-    .quad   0x0000000000200000       /* 0x08: text_offset = 2 MiB (LOAD_BASE = RAM + 2 MiB) */
+    .quad   TEXT_OFFSET              /* 0x08: text_offset = LOAD_BASE - start of RAM (2 MiB unless the board says otherwise) */
     .quad   __image_size             /* 0x10: image_size (includes .bss, stacks, page tables) */
     .quad   0x000000000000000A       /* 0x18: flags: LE, 4K pages, place anywhere */
     .quad   0                        /* 0x20: res2 */
