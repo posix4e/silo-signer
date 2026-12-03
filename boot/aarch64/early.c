@@ -107,6 +107,14 @@ static void komodo_delay_ms(uint32_t ms);
 #define R1_BANNER_ROWS       32u
 #define R1_PAGE_HOLD_MS      8000u
 #define R1_PROBE_RESET_MS    120000u
+#define R1_DISP_OVL0         0x1400B000ULL /* disp_ovl0@1400b000 */
+#define R1_DISP_OVL0_2L      0x1400C000ULL /* disp_ovl0_2l@1400c000 */
+#define R1_OVL_SRC_CON       0x002Cu       /* bit i = layer i enabled */
+#define R1_OVL_L0_CON        0x0030u       /* stride 0x20 per layer */
+#define R1_OVL_L0_SRC_SIZE   0x0038u       /* low 16 = width, high 16 = height */
+#define R1_OVL_L0_PITCH      0x0044u       /* low 16 = bytes per row */
+#define R1_OVL_L0_ADDR       0x0F40u       /* stride 0x20 per layer: active scanout PA */
+#define R1_FB_FRAME_BYTES    ((uint64_t)R1_FB_WIDTH * (uint64_t)R1_FB_HEIGHT * 4ULL)
 
 static uint64_t r1_wdt_base = R1_TOPRGU_DEFAULT;
 static uint32_t r1_wdt_mode_at_entry = 0;
@@ -115,6 +123,10 @@ static uint32_t fdt_lfb_base_h = 0;
 static uint32_t fdt_lfb_base_l = 0;
 static uint32_t fdt_lfb_vram = 0;
 static int fdt_r1_has_fw_rng = 0;
+static uint64_t r1_ovl_fb_base = 0;
+static uint32_t r1_ovl_src_con = 0;
+static uint32_t r1_ovl_l_con = 0;
+static uint32_t r1_ovl_l_pitch = 0;
 
 static void komodo_decon_kick(void) {
     volatile uint32_t * decon = (volatile uint32_t *)(uintptr_t)0x19470000ULL;
@@ -413,6 +425,44 @@ static void r1_wdt_disable(void) {
     r1_wdt_mode_at_entry = mode;
     wdt[R1_WDT_MODE / 4] = (mode & 0x00FFFFFFu & ~R1_WDT_MODE_EN) | R1_WDT_MODE_KEY;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Probes MediaTek MT6765 DISP_OVL0 / DISP_OVL0_2L for the live framebuffer address LK left
+   scanning out. On the R1, LK reserves 3 buffers at `atag,videolfb-fb_base_l` (0x7efe0000,
+   0x420000 bytes) while OVL actively scans out Buffer 2 (0x7f238000). Only call on real R1
+   hardware (not QEMU, where 0x1400B000 is unmapped). */
+static int r1_probe_live_fb(void) {
+    uint64_t const ovls[2] = { R1_DISP_OVL0, R1_DISP_OVL0_2L };
+    for (int idx = 0; idx < 2; idx++) {
+        volatile uint32_t * ovl = (volatile uint32_t *)(uintptr_t)ovls[idx];
+        uint32_t src_con = ovl[R1_OVL_SRC_CON / 4];
+        if ((src_con & 0xFu) == 0u) continue;
+        for (int layer = 3; layer >= 0; layer--) {
+            if ((src_con & (1u << (unsigned)layer)) == 0u) continue;
+            uint32_t off = (uint32_t)layer * 0x20u;
+            uint32_t addr  = ovl[(R1_OVL_L0_ADDR + off) / 4];
+            uint32_t sz    = ovl[(R1_OVL_L0_SRC_SIZE + off) / 4];
+            uint32_t con   = ovl[(R1_OVL_L0_CON + off) / 4];
+            uint32_t pitch = ovl[(R1_OVL_L0_PITCH + off) / 4] & 0xFFFFu;
+            uint32_t w = sz & 0xFFFFu;
+            uint32_t h = (sz >> 16) & 0xFFFFu;
+            if (addr >= 0x40000000u && addr < 0xC0000000u &&
+                w >= 240u && w <= 2048u && h >= 240u && h <= 2048u) {
+                r1_ovl_fb_base = (uint64_t)addr;
+                r1_ovl_src_con = src_con;
+                r1_ovl_l_con   = con;
+                r1_ovl_l_pitch = pitch;
+                boot_fb_base   = (uint64_t)addr;
+                boot_fb_width  = w;
+                boot_fb_height = h;
+                boot_fb_bpp    = 4;
+                boot_fb_stride = (pitch >= w * 4u && (pitch % 4u) == 0u && pitch / 4u <= 4096u)
+                    ? (pitch / 4u) : w;
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* Resets the R1 through the same watchdog block, the way MediaTek's kernel reboots: an immediate
@@ -1148,7 +1198,21 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
         r1_wdt_disable();
         add_window(r1_wdt_base, 0x1000ULL);     /* toprgu: watchdog and reset control */
         uint64_t lfb = ((uint64_t)fdt_lfb_base_h << 32) | (uint64_t)fdt_lfb_base_l;
-        if (lfb != 0 && (uint64_t)fdt_lfb_vram >= (uint64_t)R1_FB_WIDTH * R1_FB_HEIGHT * 4ULL) {
+        if (r1_wdt_base == R1_TOPRGU_DEFAULT) {
+            if (!r1_probe_live_fb()) {
+                if (lfb != 0 && (uint64_t)fdt_lfb_vram >= 3ULL * R1_FB_FRAME_BYTES) {
+                    boot_fb_base = lfb + 2ULL * R1_FB_FRAME_BYTES;
+                } else if (lfb != 0 && (uint64_t)fdt_lfb_vram >= R1_FB_FRAME_BYTES) {
+                    boot_fb_base = lfb;
+                } else {
+                    boot_fb_base = 0x7F238000ULL;
+                }
+                boot_fb_width = R1_FB_WIDTH;
+                boot_fb_height = R1_FB_HEIGHT;
+                boot_fb_stride = R1_FB_WIDTH;
+                boot_fb_bpp = 4;
+            }
+        } else if (lfb != 0 && (uint64_t)fdt_lfb_vram >= R1_FB_FRAME_BYTES) {
             boot_fb_base = lfb;
             boot_fb_width = R1_FB_WIDTH;
             boot_fb_height = R1_FB_HEIGHT;
@@ -1303,6 +1367,20 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
         boot_serial_hex(boot_fb_base);
         boot_serial_puts(" VRAM=");
         boot_serial_hex(fdt_lfb_vram);
+        if (fdt_lfb_base_l != 0) {
+            boot_serial_puts(" LFB=");
+            boot_serial_hex(fdt_lfb_base_l);
+        }
+        if (r1_ovl_fb_base != 0) {
+            boot_serial_puts("\ntricorder boot: OVL=");
+            boot_serial_hex(r1_ovl_fb_base);
+            boot_serial_puts(" SRC=");
+            boot_serial_hex(r1_ovl_src_con);
+            boot_serial_puts(" CON=");
+            boot_serial_hex(r1_ovl_l_con);
+            boot_serial_puts(" P=");
+            boot_serial_hex(r1_ovl_l_pitch);
+        }
         boot_serial_puts("\ntricorder boot: WDT=");
         boot_serial_hex(r1_wdt_base);
         boot_serial_puts(" MODE WAS ");

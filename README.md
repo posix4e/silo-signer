@@ -30,10 +30,11 @@ runs under QEMU, which is where it is tested.
   24 words. Keeping it on the phone's storage is written and tested under QEMU but is not safe to use yet (see
   `THREAT_MODEL.md`).
 - The phone's bootloader is unlocked. Anyone holding the phone can put another image on it.
-- A probe image for the Rabbit R1 builds, and runs under QEMU on a Cortex-A53 with the R1's device tree
-  (`scripts/qemu-r1`). One R1 has had its bootloader unlocked and its state read over fastboot
-  (`scripts/flash-r1 state`). The probe has been sent to it once, to start from memory. The R1 took it and
-  reset about fifteen seconds later, and it is not known whether the probe ran.
+- A probe image for the Rabbit R1 builds, runs under QEMU on a Cortex-A53 with the R1's device tree
+  (`scripts/qemu-r1`), and has run to completion on an unlocked R1 from `boot_b`: `TRICORDER_EXIT=0`, light-blue
+  top band (`480×640` BGRA), EL3 firmware TRNG health-checked 32 bytes, `SelfTest` SHA-256 and `BigNat`
+  matching QEMU, watchdog stopped at entry, and 120-second `r1_wdt_reset()` working. Starting from memory
+  with `fastboot boot` resets in ~10 seconds without starting the image on this R1's bootloader.
 
 ## What it does
 
@@ -142,10 +143,9 @@ makes, of both kinds. The page has been run against a stand-in for the device, n
 
 ## On the Rabbit R1
 
-No image from here is known to have run on an R1. What there is: a probe image built for it, a way to run
-that image under QEMU, and scripts that put an R1 into fastboot and send it the image. One R1 has been
-unlocked and its bootloader's state read with them, and the probe has been sent to it once; what happened is
-at the end of this section.
+A probe image builds for the R1, runs under QEMU (`scripts/qemu-r1`), and has run to completion on an
+unlocked R1 from `boot_b`. Starting an image from memory with `fastboot boot` does not start it on this
+R1's bootloader; booting from `boot_b` does.
 
 ```bash
 R1_STOCK_BOOT=/path/to/boot.img scripts/build-bare probe r1 signet
@@ -165,17 +165,19 @@ The probe stops the watchdog, then writes its report on the screen the bootloade
 across, a page at a time, and resets the device two minutes after the last page. `scripts/qemu-r1` runs the
 same image on QEMU's Cortex-A53 with the R1's device tree and saves each page to `build/r1-sim/`.
 
-What QEMU cannot show, and a first run on the device has to:
+What a run on the R1 showed (from `oem dump_pllk_log` and running the probe on `boot_b`):
 
-- That an unlocked R1 starts an image whose footer is signed with a key that is not Rabbit's.
-- That the bootloader's framebuffer is 480 pixels to a row and 32 bits to a pixel. The bootloader passes its
-  address and nothing else. The band along the top of the screen is light blue if it is.
-- That the 120 MiB between where the bootloader loads a kernel and where it puts the device tree are free.
-  The image keeps its heap there, 106 MiB of it, of which the probe uses 72. The probe lists any reserved
-  memory the device tree places inside.
-- That the firmware answers its random-number call. The R1's processor has no random-number instruction, so
-  this is the only source. If the firmware refuses, a probe says so and starts anyway; the signer would not
-  start.
+- An unlocked R1 boots a `boot_img_hdr_v2` image signed with our own AVB key from `boot_b`
+  (`img_auth_required = 0` in `oem dump_pllk_log`).
+- The panel is `ili9883_boe_mipi_hd_lcm_drv` (`480×640`, DSI `SYNC_PULSE_VDO_MODE`), 32-bit BGRA, 480 pixels
+  per row (the top band rendered light blue, not amber). LK reserves `0x420000` bytes at `0x7efe0000` and
+  actively scans out Buffer 2 at `0x7f238000`; `boot/aarch64/early.c` probes `DISP_OVL0` (`0x1400b000`) and
+  `DISP_OVL0_2L` (`0x1400c000`) (with `lfb + 2 * 480 * 640 * 4` fallback) to find the live scanout buffer.
+- `oem dump_pllk_log` shows free low DRAM from `0x40000000` to `0x47c80000` (reserved carveouts start at
+  `0x47c80000`), and the probe ran through Lean 4 initialization, `SelfTest` SHA-256
+  (`D4F64C82D5E628D88B99E46955A618F0DBCA6A6CCEF17C28FB115C8AC15D5A2A`), and the `BigNat` check cleanly inside
+  `0x40080000..0x47880000`.
+- The R1's EL3 firmware answered `MTK_SIP_KERNEL_GET_RND` and passed `Kernel.Rng`'s 32-byte health check.
 
 The R1's processor also has no data-independent-timing mode, which `THREAT_MODEL.md` counts on for the Pixel.
 
@@ -217,25 +219,34 @@ Rabbit's system runs from, and `back` returns to it; what the other slot's boot 
 from before the last update, is lost. Never run `fastboot flashing lock` on an R1 that holds anything but
 Rabbit's own images.
 
-`state` and the dry runs of the other three have been run against the unlocked R1, and `ram probe` has been
-run once. `slot` and `back` have not.
+Findings on the unlocked R1 (`k65v1_64_bsp`, bootloader `2026-09-10`):
 
-In that one run the bootloader took the image and the R1 left USB without answering the `boot` command, so
-`fastboot` reported a failed read. Fifteen seconds after the image was sent the R1 showed its preloader
-again, which is a reset, and it then started the way it does when it is plugged in while off. Nobody was
-watching the screen. Nothing on the R1 was written.
-[Issue 15](https://github.com/posix4e/silo-signer/issues/15) has the times and what to try next.
+- **`oem dump_pllk_log`**: confirmed WDT mode key `0x22000000` (LK leaves WDT enabled with `0x7d`), free low
+  DRAM `0x40000000..0x47c80000`, `lk_main_dtb` (`103,765` bytes) + `dtbo` (`40,730` bytes) matching v0.8.293
+  sizes, `vendor_boot`/`init_boot` GPT partitions present while `boot_b` boots `boot_img_hdr_v2`, and
+  `FB base = 0x7efe0000` (`0x420000` bytes) while `mt_disp_update` scans out Buffer 2 (`0x7f238000`).
+- **Why `fastboot boot` (`ram`) reset**: tested the v2 gzipped probe, a `boot_img_hdr_v4` uncompressed probe,
+  a `boot_img_hdr_v4` gzipped 268-byte AArch64 canary, and a `boot_img_hdr_v2` gzipped 268-byte AArch64 canary
+  (disables WDT on entry, paints magenta, holds 35 seconds). Every `ram` run showed `USB transmission OK`,
+  turned the screen off, and reset in ~10 seconds with `[PLFM] WDT reboot bypass power key!`,
+  `RAM_CONSOLE. wdt_status 0x800`, and `POFFSTS=0x20` without running the canary. The from-memory
+  `fastboot boot` path is broken on this bootloader.
+- **Booting from `slot` (`boot_b`)**: the first `slot probe` run stayed on LK's Orange State screen for
+  ~140 seconds before resetting via `r1_wdt_reset()`, showing that the probe ran to completion while writing
+  to Buffer 0 (`0x7efe0000`) instead of LK's active scanout Buffer 2 (`0x7f238000`). After adding `DISP_OVL0`
+  (`0x1400b000`) / `DISP_OVL0_2L` (`0x1400c000`) live framebuffer probing in `boot/aarch64/early.c` and
+  reflashing `boot_b`, the R1 displayed the light-blue top band and the final probe page
+  (`...0CD5608D0490EC095161`, `PROBE: SELFTEST SHA-256: D4F64C82...15D5A2A`, `PROBE: BIGNAT BARE-METAL CHECK: TRUE`,
+  `PROBE: NO CHECK= REQUESTED; PROBE COMPLETE`, `TRICORDER_EXIT=0`, `RESET IN 120 S`).
+- **Slot fallback**: because `slot-successful:b` was already `yes` (`tries-left=1`), the probe's 120-second
+  reset booted `slot b` again rather than falling back to `slot a`; returning to rabbitOS uses
+  `scripts/flash-r1 back a`. Once `current-slot` is `b`, `scripts/flash-r1 slot` would target `boot_a`, so
+  subsequent updates to `boot_b` should flash `boot_b` directly or switch back to `a` first.
 
-Not known about that R1:
+Still to do on that R1:
 
-- Why that run ended in a reset: whether the probe ran and the watchdog it should have stopped reset it, or
-  the bootloader never reached the probe. Starting from memory is a different path in the bootloader from
-  starting a boot partition, which is what `slot` uses.
-- Whether the device tree in `boot.img` suits it. That R1 runs firmware newer than any Rabbit has published:
-  its bootloader was built on 2026-09-10, and the newest published firmware, v0.8.293, is from May 2025.
-  `boot.img` carries v0.8.293's device tree, and the bootloader lays the R1's own, newer overlay over it.
-- Whether the bootloader goes back to the other slot by itself when the slot it was told to start never
-  marks itself good. Both slots show one try left.
+- Capture Pages 1–2 of the probe text if exact on-device `OVL`/`FDT`/`WDT` register values are needed, and
+  run `scripts/flash-r1 back a` when returning the device to rabbitOS.
 
 ## The copy of silo-os
 
