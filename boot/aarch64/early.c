@@ -665,6 +665,30 @@ static int arm_smccc_trng64(uint64_t * out) {
    does not know comes back with x0 all ones and the other registers as they were sent. */
 #define MTK_SIP_KERNEL_GET_RND 0xC200026AULL
 #define MT67XX_RNG_MAGIC       0x74726E67ULL
+#define MTK_SIP_I2C_CONTROL    0xC20002A0ULL
+
+static int r1_i2c_enable_ap_channel(uint64_t secure_id) {
+    uint64_t r0 = MTK_SIP_I2C_CONTROL, r1 = secure_id, r2 = 0x0F8CULL, r3 = 2ULL;
+    return exynos_cm_smc(&r0, &r1, &r2, &r3) == 0ULL;
+}
+
+static void r1_enable_i2c_clocks_and_channels(void) {
+    /* Ungate topckgen CLK_CFG_6 (i2c_sel PDN bit 7) and trigger CLK_CFG_UPDATE bit 24. */
+    volatile uint32_t * topckgen = (volatile uint32_t *)(uintptr_t)0x10000000ULL;
+    topckgen[0xA8 / 4] = (1u << 7);
+    topckgen[0x04 / 4] = (1u << 24);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Ungate infracfg_ao IFR2 bit 11 (I2C_AP), IFR4 bit 7 (I2C4), IFR5 bit 6 (I2C6). */
+    volatile uint32_t * infracfg = (volatile uint32_t *)(uintptr_t)0x10001000ULL;
+    infracfg[0x84 / 4] = (1u << 11);
+    infracfg[0xA8 / 4] = (1u << 7);
+    infracfg[0xC4 / 4] = (1u << 6);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    (void)r1_i2c_enable_ap_channel(4ULL);
+    (void)r1_i2c_enable_ap_channel(6ULL);
+}
 
 static int r1_smc_trng64(uint64_t * out) {
     uint64_t r0 = MTK_SIP_KERNEL_GET_RND, r1 = MT67XX_RNG_MAGIC, r2 = 0, r3 = 0;
@@ -1197,6 +1221,16 @@ void early_boot(uint64_t fdt_phys, uint64_t initial_el) {
         if (fdt_r1_wdt_base != 0) r1_wdt_base = fdt_r1_wdt_base;
         r1_wdt_disable();
         add_window(r1_wdt_base, 0x1000ULL);     /* toprgu: watchdog and reset control */
+        if (r1_wdt_base == R1_TOPRGU_DEFAULT) {
+            r1_enable_i2c_clocks_and_channels();
+            add_window(0x10000000ULL, 0x1000ULL); /* topckgen */
+            add_window(0x10001000ULL, 0x1000ULL); /* infracfg_ao */
+            add_window(0x10005000ULL, 0x1000ULL); /* gpio@10005000 */
+            add_window(0x1000D000ULL, 0x1000ULL); /* pwrap@1000d000: PMIC wrapper (MT6357 PWRKEY) */
+            add_window(0x10010000ULL, 0x1000ULL); /* kp@10010000: keypad */
+            add_window(0x1100D000ULL, 0x1000ULL); /* i2c6@1100d000: scroll wheel */
+            add_window(0x11011000ULL, 0x1000ULL); /* i2c4@11011000: touchscreen */
+        }
         uint64_t lfb = ((uint64_t)fdt_lfb_base_h << 32) | (uint64_t)fdt_lfb_base_l;
         if (r1_wdt_base == R1_TOPRGU_DEFAULT) {
             if (!r1_probe_live_fb()) {

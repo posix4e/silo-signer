@@ -13,6 +13,8 @@ import Kernel.Qemu.VirtioMmio
 import Kernel.Komodo
 import Kernel.Dwc3
 import Kernel.KomodoTouch
+import Kernel.R1
+import Kernel.R1Input
 import Tricorder.BuildConfig
 import Tricorder.Network
 import Tricorder.Crypto.Bip39Ascii
@@ -25,6 +27,7 @@ import Tricorder.Signer.Protocol
 import Tricorder.Ui.Layout
 import Tricorder.Ui.State
 import Tricorder.Ui.View
+import Tricorder.Ui.ResolutionView
 
 /-! # Tricorder Bare-Metal AArch64 OS Main Loop (`Tricorder.OsMain`)
 
@@ -58,6 +61,11 @@ structure BareState where
   deconFlushBase? : Option UInt64 := none
   gpioKeysBase? : Option UInt64 := none
   komodo : Komodo.KomodoHw := {}
+  r1Mode : Bool := false
+  r1PwrapBase? : Option UInt64 := none
+  r1Button? : Option R1Input.SideButton := none
+  r1Wheel? : Option R1Input.Och1970 := none
+  r1Touch? : Option R1Input.R1Touch := none
   keys : GpioKeys.KeysState := {}
   lastSigned? : Option SignedResult := none
   dirty : Bool := true
@@ -241,10 +249,11 @@ private def performEffect (st : BareState) (eff : Effect) : BaseIO (BareState ×
       return (st', .hostDiagnostics dig bigOk (hexBytes ent).toUpper)
 
 private def rebuildView (st : BareState) (resetFocus : Bool) : BareState :=
-  let rawCmds := View.view st.model 540 1200 28 24
+  let rawCmds := if st.r1Mode then ResolutionView.view st.model else View.view st.model 540 1200 28 24
   let nBtns := (buttonsOf rawCmds).length
   let idx := if resetFocus || nBtns == 0 then 0 else st.focusIdx % nBtns
-  let cmds := withFocusRing rawCmds idx st.model.network.palette.highlight
+  let ringCol := if st.r1Mode then ResolutionView.focusRingColor else st.model.network.palette.highlight
+  let cmds := withFocusRing rawCmds idx ringCol
   { st with focusIdx := idx, cmds, dirty := true }
 
 private def screenTag (s : Screen) : String :=
@@ -447,11 +456,15 @@ private def handleWireFrame (st : BareState) (f : Wire.Frame) : BaseIO (BareStat
 
 private def renderIfDirty (st : BareState) : BaseIO BareState := do
   if !st.dirty then return st
-  let pal := st.model.network.palette
-  let frame := renderCmds 540 1200 pal.bg st.cmds
-  Fb.blitToHardware frame.pixels 540 1200 .bgra8888
-  if let some decon := st.deconFlushBase? then
-    Komodo.deconFlushFrame decon
+  if st.r1Mode then
+    let frame := renderCmds 480 640 ResolutionView.bgColor st.cmds
+    Fb.blitToHardware frame.pixels 480 640 .bgra8888
+  else
+    let pal := st.model.network.palette
+    let frame := renderCmds 540 1200 pal.bg st.cmds
+    Fb.blitToHardware frame.pixels 540 1200 .bgra8888
+    if let some decon := st.deconFlushBase? then
+      Komodo.deconFlushFrame decon
   return { st with dirty := false }
 
 @[export tricorder_bare_main]
@@ -463,9 +476,16 @@ def bareMain : IO UInt32 := do
   let wins ← Hw.windows
   let hasPl011 := hasWindow wins Pl011.defaultBase 0x20
   let fdtRaw ← Hw.fdtBytes
-  let komodo := match Fdt.parse fdtRaw with
-    | .ok fdt => Komodo.discoverFromFdt fdt
-    | .error _ => {}
+  let fdt? := (Fdt.parse fdtRaw).toOption
+  let komodo := match fdt? with
+    | some fdt => Komodo.discoverFromFdt fdt
+    | none => {}
+  let r1 := match fdt? with
+    | some fdt => R1.discoverFromFdt fdt
+    | none => {}
+  let r1Mode := !hasPl011 && r1.wdtBase?.isSome
+  let r1PwrapBase? : Option UInt64 :=
+    if r1Mode && hasWindow wins R1.pwrapDefaultBase 0x1000 then some R1.pwrapDefaultBase else none
 
   -- Disarm BOTH Tensor G4 hardware watchdogs (`watchdog_cl0` & `watchdog_cl1`, ~87s ABL timeout!)
   if hasWindow wins Komodo.wdtCl0DefaultBase 0x10 then
@@ -541,13 +561,42 @@ def bareMain : IO UInt32 := do
     else
       pure (none, none)
 
+  let r1Button? ← if r1Mode then R1Input.initSideButton else pure none
+  let r1WheelRes? ←
+    if r1Mode && hasWindow wins R1Input.i2c6Base 0x200 then
+      some <$> R1Input.Och1970.init
+    else pure none
+  let r1TouchRes? ←
+    if r1Mode && hasWindow wins R1Input.i2c4Base 0x200 then
+      some <$> R1Input.R1Touch.init
+    else pure none
+  let r1Wheel? := match r1WheelRes? with | some (.ok w) => some w | _ => none
+  let r1Touch? := match r1TouchRes? with | some (.ok t) => some t | _ => none
+  let r1Status? : Option String :=
+    if !r1Mode then none
+    else match r1Button?, r1Wheel?, r1Touch? with
+      | some _, some _, some t => some s!"READY // KEY+WHEEL+{t.chip.label}"
+      | _, _, _ =>
+        let kDiag := match r1Button? with | some b => b.diag | none => "K:OFF"
+        let wDiag := match r1WheelRes? with
+          | some (.ok w) => s!"W:{R1Input.hex8 w.wia}"
+          | some (.error e) => e
+          | none => "W:OFF"
+        let tDiag := match r1TouchRes? with
+          | some (.ok t) => s!"T:{t.chip.label}"
+          | some (.error e) => e
+          | none => "T:OFF"
+        some s!"{kDiag} {wDiag} {tDiag}"
+
   let initModel0 := Model.initial net hasVault attempts
-  let initModel := match touchStatus?, usbStatus? with
-    | some msg, _ => { initModel0 with statusMsg := msg }
-    | none, some msg => { initModel0 with statusMsg := msg }
-    | none, none => initModel0
+  let initModel := match touchStatus?, usbStatus?, r1Status? with
+    | some msg, _, _ => { initModel0 with statusMsg := msg }
+    | none, some msg, _ => { initModel0 with statusMsg := msg }
+    | none, none, some msg => { initModel0 with statusMsg := msg }
+    | none, none, none => initModel0
   let mut st : BareState := rebuildView {
-    model := initModel, disk, blk?, vrng?, hasPl011, dwc3?, touch?, deconFlushBase?, gpioKeysBase?, komodo
+    model := initModel, disk, blk?, vrng?, hasPl011, dwc3?, touch?, deconFlushBase?, gpioKeysBase?,
+    komodo, r1Mode, r1PwrapBase?, r1Button?, r1Wheel?, r1Touch?
   } true
   st ← renderIfDirty st
   log "TRICORDER_READY"
@@ -575,6 +624,7 @@ def bareMain : IO UInt32 := do
         Komodo.deconFlushFrame decon
   let mut running := true
   let mut lastGpioTick : UInt64 := 0
+  let mut lastR1InputTick : UInt64 := 0
   let mut lastUsbUiTick : UInt64 := 0
   let mut lastHbTick : UInt64 := 0
   let mut hbPhase : Bool := false
@@ -674,6 +724,44 @@ def bareMain : IO UInt32 := do
           hbPhase := !hbPhase
           let row := if shownClkGated then hbRowAmber else if hbPhase then hbRowGreen else hbRowCyan
           paintDot row
+      -- Poll Rabbit R1 inputs (`kp` + `MT6357` side key every 5ms; `och1970` wheel + `hyn_ts` touch every 15ms)
+      if st.r1Mode then
+        let now ← Hw.ticks
+        if now - lastGpioTick ≥ 65000 then
+          lastGpioTick := now
+          let p ← match st.r1Button?, st.r1PwrapBase? with
+            | some btn, _ => btn.sample
+            | none, some pb => pure ((← R1.sampleSideButton pb).getD false)
+            | none, none => pure false
+          if p then
+            powerHoldTicks := powerHoldTicks + 1
+            if powerHoldTicks ≥ 600 then
+              let _ ← dispatch st .appPaused
+              R1.rebootToFastboot (st.r1PwrapBase?.getD R1.pwrapDefaultBase)
+          else
+            powerHoldTicks := 0
+          let (keys', ev?) := st.keys.poll { power := p }
+          st := { st with keys := keys' }
+          if let some k := ev? then
+            lastActivity := now
+            st ← handleKey st k
+            st ← renderIfDirty st
+        if now - lastR1InputTick ≥ 195000 then
+          lastR1InputTick := now
+          if let some w := st.r1Wheel? then
+            let (w', evs) ← w.poll now
+            st := { st with r1Wheel? := some w' }
+            for k in evs do
+              lastActivity := now
+              st ← handleKey st k
+              st ← renderIfDirty st
+          if let some rt := st.r1Touch? then
+            let (rt', tap?) ← rt.poll now
+            st := { st with r1Touch? := some rt' }
+            if let some (x, y) := tap? then
+              lastActivity := now
+              st ← handleTap st x y
+              st ← renderIfDirty st
       -- The touchscreen: at most one message a turn of the loop, and at most one tap from it.
       if let some t := st.touch? then
         let (t', tap?) ← t.poll 540 1200
@@ -685,7 +773,8 @@ def bareMain : IO UInt32 := do
       -- Left alone while unlocked, the signer locks: its secrets are wiped as `appPaused` wipes them.
       if st.model.secrets.isSome then
         let idleNow ← Hw.ticks
-        if idleNow - lastActivity ≥ idleLockTicks then
+        let idleTicks : UInt64 := if st.r1Mode then 3900000000 else idleLockTicks
+        if idleNow - lastActivity ≥ idleTicks then
           lastActivity := idleNow
           st ← dispatch st .appPaused
           st ← renderIfDirty st
