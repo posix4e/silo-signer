@@ -31,7 +31,9 @@ runs under QEMU, which is where it is tested.
   `THREAT_MODEL.md`).
 - The phone's bootloader is unlocked. Anyone holding the phone can put another image on it.
 - A probe image for the Rabbit R1 builds, and runs under QEMU on a Cortex-A53 with the R1's device tree
-  (`scripts/qemu-r1`). Nothing has run on an R1.
+  (`scripts/qemu-r1`). One R1 has had its bootloader unlocked and its state read over fastboot
+  (`scripts/flash-r1 state`). The probe has been sent to it once, to start from memory. The R1 took it and
+  reset about fifteen seconds later, and it is not known whether the probe ran.
 
 ## What it does
 
@@ -90,7 +92,8 @@ MkBoot/      The boot image and its signature, made in Lean
 boot/, rt/   Boot code, and the runtime's C
 Mini/, Runtime/   The runtime's Lean, from silo-os
 Tests/       signer-test, journey-test, regtest-cli, boot-img-test
-scripts/     build-bare, qemu-checks, qemu-regtest-e2e, qemu-r1, regtest-e2e, flash-komodo
+scripts/     build-bare, qemu-checks, qemu-regtest-e2e, qemu-r1, regtest-e2e, flash-komodo, r1-fastboot,
+             flash-r1
 tools/       tricorder_usb.c, the command line for the cable on macOS
 ```
 
@@ -139,8 +142,10 @@ makes, of both kinds. The page has been run against a stand-in for the device, n
 
 ## On the Rabbit R1
 
-Nothing here has run on an R1. What there is: a probe image built for it, and a way to run that image under
-QEMU.
+No image from here is known to have run on an R1. What there is: a probe image built for it, a way to run
+that image under QEMU, and scripts that put an R1 into fastboot and send it the image. One R1 has been
+unlocked and its bootloader's state read with them, and the probe has been sent to it once; what happened is
+at the end of this section.
 
 ```bash
 R1_STOCK_BOOT=/path/to/boot.img scripts/build-bare probe r1 signet
@@ -175,7 +180,62 @@ What QEMU cannot show, and a first run on the device has to:
 The R1's processor also has no data-independent-timing mode, which `THREAT_MODEL.md` counts on for the Pixel.
 
 Not written for the R1: USB (a Mentor MUSB controller, not the Pixel's DWC3), the touchscreen, the scroll
-wheel, the side button, screens laid out for 480 by 640, and a script to flash it.
+wheel, the side button, and screens laid out for 480 by 640.
+
+### Putting the image on an R1
+
+Rabbit lets an owner unlock the bootloader, at the cost of the warranty and of everything on the device.
+Their instructions are at <https://www.rabbit.tech/support/article/unlock-bootloader-rabbit-r1>. Three
+things they do not say, found on one R1 in December 2026:
+
+- The switches are in OS3 on the web (`os3.rabbit.tech`, settings, r1), under "developer mode".
+- The R1 takes the "bootloader unlock" switch only if it is awake on its home screen and on Wi-Fi at the
+  moment the switch is turned on. Rabbit's server accepts the switch either way. Until the R1 has taken it,
+  `fastboot flashing get_unlock_ability` answers 0 and `fastboot flashing unlock` is refused. Turning the
+  switch off and on again with the R1 awake was what made it answer otherwise.
+- There is no button combination for fastboot, and Rabbit's system has no adb. A powered-off R1 that is
+  plugged in shows its preloader as a USB serial port for about a second and a half, and writing `FASTBOOT`
+  to that port stops the bootloader in fastboot. Rabbit's web flash tool does this after a click that has to
+  land inside the same second and a half. `scripts/r1-fastboot` waits for the port and writes to it the
+  moment it appears. It is written for macOS only.
+
+```bash
+scripts/r1-fastboot            # then unplug the R1, switch it off, and plug it back in
+fastboot flashing unlock       # once, after the R1 has taken the switch; wipes the R1
+scripts/flash-r1 state         # what the bootloader says: locked or not, which slot, each slot's health
+scripts/flash-r1 ram probe     # start the probe from memory, once; nothing on the R1 is written
+scripts/flash-r1 slot probe    # write it to the slot the R1 is not using, and start that slot
+scripts/flash-r1 back a        # start slot a again
+```
+
+`flash-r1` picks the R1 out of the fastboot devices by its product name and names it by serial number in
+every command, so a phone that is also in fastboot is not written. It waits for an R1 with `r1-fastboot` if
+none is there. `ram` and `slot` refuse a locked bootloader, `slot` refuses an image that is not the size of
+the partition, and each of `ram`, `slot` and `back` says what it is about to do and asks first. `--dry-run`
+prints the commands that would write or restart and sends none of them. `slot` does not write the slot
+Rabbit's system runs from, and `back` returns to it; what the other slot's boot partition held, the system
+from before the last update, is lost. Never run `fastboot flashing lock` on an R1 that holds anything but
+Rabbit's own images.
+
+`state` and the dry runs of the other three have been run against the unlocked R1, and `ram probe` has been
+run once. `slot` and `back` have not.
+
+In that one run the bootloader took the image and the R1 left USB without answering the `boot` command, so
+`fastboot` reported a failed read. Fifteen seconds after the image was sent the R1 showed its preloader
+again, which is a reset, and it then started the way it does when it is plugged in while off. Nobody was
+watching the screen. Nothing on the R1 was written.
+[Issue 15](https://github.com/posix4e/silo-signer/issues/15) has the times and what to try next.
+
+Not known about that R1:
+
+- Why that run ended in a reset: whether the probe ran and the watchdog it should have stopped reset it, or
+  the bootloader never reached the probe. Starting from memory is a different path in the bootloader from
+  starting a boot partition, which is what `slot` uses.
+- Whether the device tree in `boot.img` suits it. That R1 runs firmware newer than any Rabbit has published:
+  its bootloader was built on 2026-09-10, and the newest published firmware, v0.8.293, is from May 2025.
+  `boot.img` carries v0.8.293's device tree, and the bootloader lays the R1's own, newer overlay over it.
+- Whether the bootloader goes back to the other slot by itself when the slot it was told to start never
+  marks itself good. Both slots show one try left.
 
 ## The copy of silo-os
 

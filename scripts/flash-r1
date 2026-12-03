@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Runs a Tricorder image on a Rabbit R1 over fastboot.
+#
+#   scripts/flash-r1 state
+#     Prints what the R1's bootloader says about itself: locked or not, which slot it starts, and
+#     whether each slot is marked good. Writes nothing.
+#
+#   scripts/flash-r1 ram <probe|os> [signet|regtest|mainnet]
+#     Sends boot.img with `fastboot boot`. The bootloader starts it from memory, once. Nothing on
+#     the R1 is written, and the next start is whatever the R1 started before.
+#
+#   scripts/flash-r1 slot <probe|os> [signet|regtest|mainnet]
+#     Writes boot.img to the boot partition of the slot the R1 is NOT using, makes that slot the one
+#     to start, and restarts. The slot Rabbit's system runs from is not written. What the other
+#     slot's boot partition held before (the system from before the last update) is gone.
+#
+#   scripts/flash-r1 back <a|b>
+#     Makes slot a or b the one to start, and restarts. `slot` prints which letter to give.
+#
+# Options, anywhere on the line:
+#   --yes      do not ask before `ram`, `slot` or `back`
+#   --dry-run  print the fastboot commands that would write or restart, and run only the ones that read
+#
+# The R1 is found among the fastboot devices by its product name, and every command names it by
+# serial number, so a phone that is also in fastboot is never written. If no R1 is in fastboot the
+# script waits for one: scripts/r1-fastboot asks the R1's preloader for fastboot the moment a
+# powered-off R1 is plugged in.
+#
+# The bootloader has to be unlocked first; the README says how. Never run `fastboot flashing lock`
+# on an R1 that holds anything but Rabbit's own images.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+product="k65v1_64_bsp"
+yes=0
+dry=0
+mode=""
+arg1=""
+arg2=""
+for a in "$@"; do
+  case "$a" in
+    --yes) yes=1 ;;
+    --dry-run) dry=1 ;;
+    -*) echo "flash-r1: unknown option $a" >&2; exit 2 ;;
+    *)
+      if [ -z "$mode" ]; then mode="$a"
+      elif [ -z "$arg1" ]; then arg1="$a"
+      elif [ -z "$arg2" ]; then arg2="$a"
+      else echo "flash-r1: too many arguments" >&2; exit 2
+      fi ;;
+  esac
+done
+
+usage() {
+  echo "usage:" >&2
+  echo "  scripts/flash-r1 state" >&2
+  echo "  scripts/flash-r1 ram  <probe|os> [signet|regtest|mainnet]   [--yes] [--dry-run]" >&2
+  echo "  scripts/flash-r1 slot <probe|os> [signet|regtest|mainnet]   [--yes] [--dry-run]" >&2
+  echo "  scripts/flash-r1 back <a|b>                                 [--yes] [--dry-run]" >&2
+  exit 2
+}
+
+serial=""
+
+# Sets `serial` to the one fastboot device whose product is the R1's. Leaves it empty if there is none.
+find_r1() {
+  local s p
+  serial=""
+  for s in $(fastboot devices | awk '$2 == "fastboot" { print $1 }'); do
+    p="$(fastboot -s "$s" getvar product 2>&1 | awk '$1 == "product:" { print $2; exit }')"
+    if [ "$p" = "$product" ]; then
+      if [ -n "$serial" ]; then
+        echo "flash-r1: more than one R1 is in fastboot; unplug all but one" >&2
+        exit 1
+      fi
+      serial="$s"
+    fi
+  done
+}
+
+need_r1() {
+  find_r1
+  if [ -z "$serial" ]; then
+    echo "==> no R1 in fastboot; waiting for one"
+    "$root/scripts/r1-fastboot" 600 || { echo "flash-r1: the R1 did not reach fastboot" >&2; exit 1; }
+    find_r1
+    [ -n "$serial" ] || { echo "flash-r1: a device reached fastboot, but its product is not $product" >&2; exit 1; }
+  fi
+}
+
+# One bootloader variable, or nothing if the bootloader does not have it.
+var() {
+  fastboot -s "$serial" getvar "$1" 2>&1 | awk -v k="$1:" '$1 == k { print $2; exit }'
+}
+
+# A fastboot command that writes to the R1 or restarts it.
+fb() {
+  if [ "$dry" = 1 ]; then
+    echo "    would run: fastboot -s <the R1> $*"
+  else
+    fastboot -s "$serial" "$@"
+  fi
+}
+
+confirm() {
+  local reply
+  echo "$1"
+  if [ "$dry" = 1 ]; then echo "    (--dry-run: nothing below is sent)"; return 0; fi
+  [ "$yes" = 1 ] && return 0
+  printf 'Type yes to go on: '
+  read -r reply
+  [ "$reply" = yes ] || { echo "stopped; nothing was done" >&2; exit 1; }
+}
+
+show_state() {
+  local s
+  echo "    product            $(var product)"
+  echo "    bootloader         $(var version-bootloader)"
+  echo "    unlocked           $(var unlocked)"
+  echo "    secure             $(var secure)"
+  echo "    battery ok         $(var battery-soc-ok) ($(var battery-voltage))"
+  echo "    slot it starts     $(var current-slot)"
+  for s in a b; do
+    echo "    slot $s             good=$(var "slot-successful:$s") unbootable=$(var "slot-unbootable:$s") tries-left=$(var "slot-retry-count:$s") boot=0x$(var "partition-size:boot_$s") bytes"
+  done
+}
+
+need_unlocked() {
+  local u
+  u="$(var unlocked)"
+  if [ "$u" != "yes" ]; then
+    echo "REFUSED: the R1's bootloader is locked (unlocked=$u)." >&2
+    echo "The README's section on the Rabbit R1 says how to unlock it. Unlocking wipes the R1." >&2
+    exit 1
+  fi
+}
+
+# Sets `img` to the boot.img for `<kind> [net]`, after checking it is one the R1 can take.
+img=""
+pick_image() {
+  local kind="$1" net="${2:-signet}" dir
+  case "$kind" in probe|os) ;; *) usage ;; esac
+  case "$net" in signet|regtest|mainnet) ;; *) usage ;; esac
+  dir="$root/build/bare-$kind-r1-$net"
+  img="$dir/boot.img"
+  [ -f "$img" ] || { echo "missing $img (run R1_STOCK_BOOT=... scripts/build-bare $kind r1 $net)" >&2; exit 2; }
+  if [ -x "$root/.lake/build/bin/mkboot" ]; then
+    echo "==> checking $img"
+    "$root/.lake/build/bin/mkboot" check-v2 "$img" | sed 's/^/    /'
+  fi
+}
+
+other_slot() {
+  case "$1" in
+    a) echo b ;;
+    b) echo a ;;
+    *) echo "flash-r1: the bootloader names its slot '$1', not a or b" >&2; exit 1 ;;
+  esac
+}
+
+case "$mode" in
+  state)
+    need_r1
+    echo "==> the R1's bootloader says"
+    show_state
+    ;;
+
+  ram)
+    [ -n "$arg1" ] || usage
+    pick_image "$arg1" "$arg2"
+    need_r1
+    need_unlocked
+    echo "==> the R1's bootloader says"
+    show_state
+    confirm "==> about to start $img from memory, once. Nothing on the R1 is written."
+    if [ "$dry" = 1 ]; then
+      fb boot "$img"
+    else
+      # This bootloader jumps into the image without answering the `boot` command, so fastboot
+      # reports a failed read from a device that has gone. A refusal looks different: the
+      # bootloader answers it, as FAILED (remote: ...), and stays in fastboot.
+      set +e
+      out="$(fastboot -s "$serial" boot "$img" 2>&1)"
+      rc=$?
+      set -e
+      echo "    ${out//$'\n'/$'\n'    }"
+      if [ "$rc" != 0 ]; then
+        if echo "$out" | grep -q 'remote:'; then
+          echo "REFUSED by the bootloader; nothing was started." >&2
+          exit 1
+        fi
+        sleep 2
+        if fastboot devices | awk '{ print $1 }' | grep -qxF "$serial"; then
+          echo "flash-r1: the R1 is still in fastboot; the image was not started." >&2
+          exit 1
+        fi
+        echo "==> the R1 took the image and left fastboot without answering."
+      fi
+    fi
+    echo "==> sent. A probe shows its report a page at a time and resets the R1 two minutes after the last"
+    echo "    page; the R1 then starts what it started before."
+    ;;
+
+  slot)
+    [ -n "$arg1" ] || usage
+    pick_image "$arg1" "$arg2"
+    need_r1
+    need_unlocked
+    cur="$(var current-slot)"
+    other="$(other_slot "$cur")"
+    size_hex="$(var "partition-size:boot_$other")"
+    [ -n "$size_hex" ] || { echo "flash-r1: the bootloader gives no size for boot_$other" >&2; exit 1; }
+    size=$((16#$size_hex))
+    have="$(wc -c < "$img" | tr -d ' ')"
+    if [ "$have" != "$size" ]; then
+      echo "REFUSED: $img is $have bytes and boot_$other is $size; the image is a whole partition and must match." >&2
+      exit 1
+    fi
+    echo "==> the R1's bootloader says"
+    show_state
+    confirm "==> about to write $img to boot_$other, make slot $other the one to start, and restart.
+    Slot $cur, which the R1 starts now, is not written. What boot_$other holds now is lost."
+    fb flash "boot_$other" "$img"
+    fb set_active "$other"
+    if [ "$dry" != 1 ]; then
+      echo "==> after the write, the bootloader says"
+      show_state
+    fi
+    fb reboot
+    echo "==> done. To start slot $cur again: put the R1 in fastboot and run"
+    echo "    scripts/flash-r1 back $cur"
+    ;;
+
+  back)
+    case "$arg1" in a|b) ;; *) usage ;; esac
+    need_r1
+    echo "==> the R1's bootloader says"
+    show_state
+    confirm "==> about to make slot $arg1 the one to start, and restart."
+    fb set_active "$arg1"
+    fb reboot
+    ;;
+
+  *)
+    usage
+    ;;
+esac
