@@ -17,6 +17,11 @@ ENTRY(_image_start)
    Override with --defsym=LOAD_BASE=0x80200000 for Pixel 9 Pro XL (komodo). */
 PROVIDE(LOAD_BASE = 0x40200000);
 
+/* How far above the start of RAM the image sits: the `text_offset` field of the ARM64 Image header.
+   Override with --defsym=TEXT_OFFSET=0x80000 for the Rabbit R1, whose bootloader puts a kernel at
+   0x40080000. */
+PROVIDE(TEXT_OFFSET = 0x200000);
+
 SECTIONS {
     . = LOAD_BASE;
     __image_start = .;

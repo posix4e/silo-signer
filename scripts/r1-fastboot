@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Puts a Rabbit R1 into fastboot.
+
+The R1 has no button combination for fastboot and its system has no adb. When a powered-off R1 is
+plugged in, its MediaTek preloader shows up for about a second and a half as a USB serial port
+(vendor 0x0e8d, product 0x2000). Writing the eight bytes "FASTBOOT" to that port makes the
+bootloader stop in fastboot (0x0e8d:0x201c) instead of starting the system; the preloader answers
+"TOOBTSAF". Rabbit's web flash tool does exactly this, after a click that has to land inside the
+same second and a half. This waits for the port and writes to it the moment it appears.
+
+    scripts/r1-fastboot [seconds-to-wait]      (default 600)
+
+Start it, then unplug the R1, switch it off, and plug it back in. Each plug-in of a powered-off R1
+is one chance, and the script keeps watching until it sees fastboot or the time runs out.
+
+Exit status: 0 the R1 is in fastboot; 3 no preloader port turned up; 4 the preloader was asked,
+but fastboot never appeared.
+"""
+import glob
+import os
+import re
+import select
+import subprocess
+import sys
+import termios
+import time
+
+MTK_VENDOR = 0x0E8D
+PRELOADER_PRODUCT = 0x2000
+FASTBOOT_PRODUCT = 0x201C
+START = time.time()
+
+
+def say(msg):
+    print(f"[{time.time() - START:7.2f}s] {msg}", flush=True)
+
+
+def usb_products(vendor):
+    """Product ids of every USB device from `vendor` that is plugged in now (macOS `ioreg`)."""
+    out = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w", "0"],
+                         capture_output=True, text=True).stdout
+    found = []
+    for block in out.split("+-o ")[1:]:
+        v = re.search(r'"idVendor" = (\d+)', block)
+        p = re.search(r'"idProduct" = (\d+)', block)
+        if v and p and int(v.group(1)) == vendor:
+            found.append(int(p.group(1)))
+    return found
+
+
+def open_port(path, patience=1.2):
+    """Opens the serial port raw at 115200, retrying while the driver is still attaching."""
+    deadline = time.time() + patience
+    last = None
+    while time.time() < deadline:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            last = e
+            time.sleep(0.01)
+            continue
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0
+        attrs[4] = attrs[5] = termios.B115200
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        return fd
+    raise last if last else OSError("port never opened")
+
+
+def ask_for_fastboot(path):
+    """Writes "FASTBOOT" to the preloader's port. True if the preloader answered "TOOBTSAF"."""
+    fd = open_port(path)
+    try:
+        os.write(fd, b"FASTBOOT")
+        say(f'wrote "FASTBOOT" to {path}')
+        heard = b""
+        again = False
+        until = time.time() + 1.0
+        while time.time() < until:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 64)
+            except OSError:
+                break  # the port goes away when the preloader moves on
+            if not chunk:
+                continue
+            heard += chunk
+            if b"TOOBTSAF" in heard:
+                break
+            if b"READY" in heard and not again:
+                # The preloader announced itself after the first write, so say it once more.
+                again = True
+                try:
+                    os.write(fd, b"FASTBOOT")
+                except OSError:
+                    break
+        say(f"preloader answered: {heard!r}")
+        return b"TOOBTSAF" in heard
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def in_fastboot():
+    """True once the R1 is on USB as a fastboot device and `fastboot devices` lists something."""
+    if FASTBOOT_PRODUCT not in usb_products(MTK_VENDOR):
+        return False
+    out = subprocess.run(["fastboot", "devices"], capture_output=True, text=True).stdout
+    return bool(out.strip())
+
+
+def wait_for_fastboot(seconds):
+    until = time.time() + seconds
+    while time.time() < until:
+        if in_fastboot():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def main():
+    if len(sys.argv) > 2 or (len(sys.argv) == 2 and not sys.argv[1].replace(".", "", 1).isdigit()):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if sys.platform != "darwin":
+        print("r1-fastboot: finds the preloader with macOS's ioreg and /dev/cu.usbmodem*; "
+              "it has not been written for this system", file=sys.stderr)
+        return 2
+    wait = float(sys.argv[1]) if len(sys.argv) == 2 else 600.0
+    if in_fastboot():
+        say("the R1 is already in fastboot")
+        return 0
+    seen = set(glob.glob("/dev/cu.usbmodem*"))
+    asked = False
+    say(f"unplug the R1, switch it off, and plug it back in; watching for {wait:.0f} s")
+    until = time.time() + wait
+    while time.time() < until:
+        now = set(glob.glob("/dev/cu.usbmodem*"))
+        fresh = now - seen
+        seen = now
+        for path in sorted(fresh):
+            products = usb_products(MTK_VENDOR)
+            if PRELOADER_PRODUCT not in products:
+                say(f"new serial port {path} is not a MediaTek preloader; left alone")
+                continue
+            try:
+                acked = ask_for_fastboot(path)
+            except OSError as e:
+                say(f"could not use {path}: {e}")
+                continue
+            asked = True
+            if not acked:
+                say("no acknowledgement read; checking for fastboot anyway")
+            if wait_for_fastboot(25):
+                say("the R1 is in fastboot")
+                return 0
+            say("fastboot did not appear; unplug the R1 and plug it in again to retry")
+        time.sleep(0.01)
+    say("gave up waiting")
+    return 4 if asked else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

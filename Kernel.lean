@@ -17,3 +17,4 @@ import Kernel.Qemu.Pl011
 import Kernel.Qemu.Ramfb
 import Kernel.Qemu.VirtioMmio
 import Kernel.Komodo
+import Kernel.R1

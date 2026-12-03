@@ -251,4 +251,66 @@ def verifyVbmeta (vbmeta bootImg : ByteArray) (pubPem : String) : IO (Except Str
     return .error "boot.img SHA-256 digest does not match signed vbmeta AvbHashDescriptor"
   return .ok s!"AVB2 OK: RSA-4096 verified, boot.img ({bootImg.size}B) SHA-256 matches signed vbmeta"
 
+/-! ## Hash footer
+
+A partition that another `vbmeta` points to with a chain descriptor must end in an `AvbFooter`: 64
+bytes, in the last 64 bytes of the partition, saying where in the partition its own vbmeta blob is.
+The Rabbit R1's stock `vbmeta` chains to `boot` this way, so its bootloader looks for a footer on
+whatever is in the boot partition. `avbtool add_hash_footer` lays a partition out as below, and so
+does `addHashFooter`:
+
+    [ image ][ zeros to a 4,096-byte boundary ][ vbmeta blob ][ zeros ][ AvbFooter ]
+
+`AvbFooter` (big-endian): magic `"AVBf"`, version major and minor (1, 0), `original_image_size`,
+`vbmeta_offset`, `vbmeta_size`, then 28 reserved bytes. -/
+
+def footerSize : Nat := 64
+def footerBlockSize : Nat := 4096
+
+structure Footer where
+  originalImageSize : Nat
+  vbmetaOffset : Nat
+  vbmetaSize : Nat
+  deriving BEq, Repr, Inhabited
+
+/-- `n` zero bytes, built in 4 KiB pieces so that megabytes of padding stay cheap. -/
+private def zeroBytes (n : Nat) : ByteArray := Id.run do
+  let chunk := ByteArray.mk (Array.replicate 4096 0)
+  let mut out := ByteArray.empty
+  for _ in [0:n / 4096] do
+    out := out ++ chunk
+  return out ++ chunk.extract 0 (n % 4096)
+
+/-- A whole partition image of `partitionSize` bytes: `image`, then `vbmeta` (which must describe
+`image`), with an `AvbFooter` at the very end. -/
+def addHashFooter (image vbmeta : ByteArray) (partitionSize : Nat) : Except String ByteArray := do
+  let vbmetaOffset := ((image.size + footerBlockSize - 1) / footerBlockSize) * footerBlockSize
+  if vbmetaOffset + vbmeta.size + footerSize > partitionSize then
+    throw s!"image ({image.size}B) and vbmeta ({vbmeta.size}B) do not fit a {partitionSize}-byte partition"
+  let mut footer := footerMagic
+  footer := pushBe32 footer 1
+  footer := pushBe32 footer 0
+  footer := pushBe64 footer image.size
+  footer := pushBe64 footer vbmetaOffset
+  footer := pushBe64 footer vbmeta.size
+  footer := padZeros footer footerSize
+  let body := image ++ zeroBytes (vbmetaOffset - image.size) ++ vbmeta
+  return body ++ zeroBytes (partitionSize - footerSize - body.size) ++ footer
+
+/-- Reads the `AvbFooter` in the last 64 bytes of a partition image and checks it points inside it. -/
+def parseFooter (partition : ByteArray) : Except String Footer := do
+  if partition.size < footerSize then throw "partition image shorter than an AVB footer"
+  let at' := partition.size - footerSize
+  if partition.extract at' (at' + 4) != footerMagic then throw "no AVBf footer at the end of the partition image"
+  if readBe32 partition (at' + 4) != 1 then throw "unsupported AVB footer version"
+  let footer : Footer := {
+    originalImageSize := readBe64 partition (at' + 12)
+    vbmetaOffset := readBe64 partition (at' + 20)
+    vbmetaSize := readBe64 partition (at' + 28)
+  }
+  if footer.originalImageSize > footer.vbmetaOffset ||
+      footer.vbmetaOffset + footer.vbmetaSize > at' then
+    throw "AVB footer points outside the partition image"
+  return footer
+
 end MkBoot.Avb2
